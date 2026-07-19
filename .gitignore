@@ -1,0 +1,10 @@
+build/
+*.o
+*.exe
+*.sys
+*.obj
+*.pdb
+.vs/
+.vscode/
+*.swp
+*~
