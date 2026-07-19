@@ -1,5 +1,15 @@
-// Per-core VT-x runtime state. In a real driver this lives in non-paged memory
-// allocated by ExAllocatePool and is indexed by KeGetCurrentProcessorNumber().
+// Per-core VT-x runtime state.
+//
+// Initialization uses KeGenericCallDpc to run a DPC callback on every
+// processor.  Each core's VMXON, VMCS, MSR bitmap and EPT are set up
+// ON that core because VMX state is per-physical-processor and VMXON
+// must execute in the context of the owning core.
+//
+// The per-core state array is allocated dynamically from non-paged pool
+// based on the actual active processor count returned by
+// KeQueryActiveProcessorCount().
+
+#pragma once
 
 #include "../core/types.hpp"
 #include "../core/cpuid.hpp"
@@ -9,18 +19,34 @@
 #include "../vmexit/vmexit.hpp"
 #include "../syscall/syscall.hpp"
 
-#include <atomic>
-#include <new>
+#include <cstring>
 
 #if defined(_KERNEL_MODE)
+
 extern "C" {
     NTKERNELAPI NTSTATUS NTAPI IoCreateDriver(PUNICODE_STRING, PDRIVER_INITIALIZE);
+
     NTKERNELAPI PHYSICAL_ADDRESS NTAPI MmGetPhysicalAddress(PVOID);
     NTKERNELAPI PVOID NTAPI MmAllocateContiguousMemory(SIZE_T, PHYSICAL_ADDRESS);
     NTKERNELAPI VOID NTAPI MmFreeContiguousMemory(PVOID);
-    NTKERNELAPI VOID NTAPI KeStallExecutionProcessor(ULONG);
+
+    NTKERNELAPI ULONG NTAPI KeQueryActiveProcessorCount(PKAFFINITY);
+    NTKERNELAPI ULONG NTAPI KeGetCurrentProcessorNumber(VOID);
+
+    // KeGenericCallDpc runs Routine on ALL active processors.
+    // Routine receives (PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2).
+    //   Arg1 = the Routine parameter passed to KeGenericCallDpc (our context)
+    //   Arg2 = (PVOID)(ULONG_PTR)KeGetCurrentProcessorNumber()
+    // Routine is called at IRQL = IPI_LEVEL with all interrupts masked.
+    NTKERNELAPI VOID NTAPI KeGenericCallDpc(
+        PKDEFERRED_ROUTINE Routine,
+        PVOID              Context
+    );
+
+    NTKERNELAPI VOID NTAPI KeStallExecutionProcessor(ULONG MicroSeconds);
 }
-#endif
+
+#endif // _KERNEL_MODE
 
 namespace sentinel::runtime {
 
@@ -28,42 +54,71 @@ using namespace sentinel::vmx;
 using namespace sentinel::ept;
 using namespace sentinel::syscall;
 
+// ── Per-core state ──────────────────────────────────────────────────
+
 struct PerCoreState {
-    u8          vmxon_region[4096] alignas(4096);
-    u8          vmcs_region[4096]  alignas(4096);
-    u8          msr_bitmap[4096]   alignas(4096);
-    u8          io_bitmap_a[4096]  alignas(4096);
-    u8          io_bitmap_b[4096]  alignas(4096);
-    EptPageTable ept_pml4;
-    EptState    ept;
-    u64         host_stack[4096]  alignas(16);
-    u64         host_rsp;
-    u64         host_rip;
-    u64         guest_rsp;
-    u64         guest_rip;
-    u64         vmxon_phys;
-    u64         vmcs_phys;
-    u64         msr_phys;
-    u64         ioa_phys;
-    u64         iob_phys;
-    u64         ept_pml4_phys;
-    bool        vmxon_active;
-    bool        launched;
+    // VMX regions — must be 4 KB aligned, < 4 GB physical
+    u8           vmxon_region[4096] alignas(4096);
+    u8           vmcs_region[4096]  alignas(4096);
+    u8           msr_bitmap[4096]   alignas(4096);
+    u8           io_bitmap_a[4096]  alignas(4096);
+    u8           io_bitmap_b[4096]  alignas(4096);
+
+    // EPT
+    EptPageTable  ept_pml4;
+    EptState      ept;
+
+    // Host stack (used as RSP when VM-exit fires)
+    u8           host_stack[16384]  alignas(16);
+
+    // Cached physical addresses (filled at init time)
+    u64          vmxon_phys;
+    u64          vmcs_phys;
+    u64          msr_phys;
+    u64          ioa_phys;
+    u64          iob_phys;
+    u64          ept_pml4_phys;
+
+    // Runtime flags
+    bool         vmxon_active;
+    bool         launched;
     core::Status last_status;
+
+    // Processor number this state belongs to (filled during init)
+    u32          processor_number;
 };
 
-static std::atomic<u32> g_core_count{0};
-static PerCoreState     g_per_core[64];
+// ── Globals ─────────────────────────────────────────────────────────
 
-static void write_seg(VmcsField sel, VmcsField ar, u16 selector, u64 base, u32 limit, u32 ar_value) {
-    Vmcs::write(sel,  selector);
-    Vmcs::write(ar,   ar_value);
-    Vmcs::write(limit ? VmcsField::GuestESLimit : VmcsField::GuestESBase, 0);
-    (void)limit;
-    (void)base;
-}
+static PerCoreState** g_per_core   = nullptr;   // array of pointers, indexed by proc#
+static u32            g_core_count = 0;
 
-core::Status init_per_core(PerCoreState& s) {
+// ── DPC callback: runs on every processor via KeGenericCallDpc ─────
+//
+//  Arg2 = (PVOID)(ULONG_PTR) current_processor_number
+//
+//  The callback:
+//    1. Picks the PerCoreState for this processor
+//    2. Zeroes and sets up VMXON revision
+//    3. Sets up EPT identity map and MSR bitmap
+//    4. Executes VMXON (ring 0, on the owning core)
+
+static void init_core_dpc(
+    PKDPC /*dpc*/,
+    PVOID context,       // unused
+    PVOID /*arg1*/,
+    PVOID arg2           // = (PVOID)(ULONG_PTR)KeGetCurrentProcessorNumber()
+) noexcept {
+    ULONG cpu = static_cast<ULONG>(reinterpret_cast<ULONG_PTR>(arg2));
+    (void)context;
+
+    if (cpu >= g_core_count || !g_per_core || !g_per_core[cpu])
+        return;
+
+    PerCoreState& s = *g_per_core[cpu];
+    s.processor_number = cpu;
+
+    // Zero all regions
     std::memset(s.vmxon_region, 0, sizeof(s.vmxon_region));
     std::memset(s.vmcs_region,  0, sizeof(s.vmcs_region));
     std::memset(s.msr_bitmap,   0, sizeof(s.msr_bitmap));
@@ -71,24 +126,155 @@ core::Status init_per_core(PerCoreState& s) {
     std::memset(s.io_bitmap_b,  0, sizeof(s.io_bitmap_b));
     std::memset(&s.ept_pml4,    0, sizeof(s.ept_pml4));
 
-    s.vmxon_phys   = reinterpret_cast<u64>(s.vmxon_region);
-    s.vmcs_phys    = reinterpret_cast<u64>(s.vmcs_region);
-    s.msr_phys     = reinterpret_cast<u64>(s.msr_bitmap);
-    s.ioa_phys     = reinterpret_cast<u64>(s.io_bitmap_a);
-    s.iob_phys     = reinterpret_cast<u64>(s.io_bitmap_b);
-    s.ept_pml4_phys= reinterpret_cast<u64>(&s.ept_pml4);
-
+    // Write VMX revision ID into VMXON region (required by hardware)
     *reinterpret_cast<u32*>(&s.vmxon_region[0]) = core::VmxRevisionId;
 
-    if (auto st = ept::init(s.ept, s.ept_pml4_phys); st != core::Status::Ok) return st;
-    if (auto st = ept::build_identity_map(s.ept); st != core::Status::Ok) return st;
+    // Physical addresses for hardware structures
+    s.vmxon_phys    = reinterpret_cast<u64>(MmGetPhysicalAddress(s.vmxon_region).QuadPart);
+    s.vmcs_phys     = reinterpret_cast<u64>(MmGetPhysicalAddress(s.vmcs_region).QuadPart);
+    s.msr_phys      = reinterpret_cast<u64>(MmGetPhysicalAddress(s.msr_bitmap).QuadPart);
+    s.ioa_phys      = reinterpret_cast<u64>(MmGetPhysicalAddress(s.io_bitmap_a).QuadPart);
+    s.iob_phys      = reinterpret_cast<u64>(MmGetPhysicalAddress(s.io_bitmap_b).QuadPart);
+    s.ept_pml4_phys = reinterpret_cast<u64>(MmGetPhysicalAddress(&s.ept_pml4).QuadPart);
 
-    if (auto st = install_msr_bitmap(s.msr_bitmap); st != core::Status::Ok) return st;
+    // Init EPT identity map
+    s.last_status = ept::init(s.ept, s.ept_pml4_phys);
+    if (s.last_status == core::Status::Ok)
+        s.last_status = ept::build_identity_map(s.ept);
+
+    // Init MSR bitmap (intercept LSTAR, SYSENTER, etc.)
+    if (s.last_status == core::Status::Ok)
+        s.last_status = install_msr_bitmap(s.msr_bitmap);
+
+    // Execute VMXON ON THIS CORE
+    if (s.last_status == core::Status::Ok) {
+        // Set CR4.VMXE
+        __writecr4(__readcr4() | 0x2000);
+
+        u8 ok = _vmxon(s.vmxon_phys);
+        s.last_status = (ok == 0) ? core::Status::Ok : core::Status::VmxonFailed;
+        s.vmxon_active = (ok == 0);
+    }
+}
+
+// ── Teardown DPC: VMXOFF on every core ─────────────────────────────
+
+static void teardown_core_dpc(
+    PKDPC /*dpc*/,
+    PVOID /*context*/,
+    PVOID /*arg1*/,
+    PVOID arg2
+) noexcept {
+    ULONG cpu = static_cast<ULONG>(reinterpret_cast<ULONG_PTR>(arg2));
+
+    if (cpu >= g_core_count || !g_per_core || !g_per_core[cpu])
+        return;
+
+    PerCoreState& s = *g_per_core[cpu];
+
+    if (s.vmxon_active) {
+        if (s.launched) {
+            _vmxoff();
+            s.launched = false;
+        }
+        _vmxoff();
+        s.vmxon_active = false;
+    }
+
+    // Clear CR4.VMXE
+    __writecr4(__readcr4() & ~0x2000ULL);
+}
+
+// ── Public API ──────────────────────────────────────────────────────
+
+// Allocate per-core state for all active processors and run VMXON
+// on each core via KeGenericCallDpc.
+//
+// MUST be called at PASSIVE_LEVEL from DriverEntry.
+
+inline core::Status init_all_cores() {
+    // Query active processor count
+    g_core_count = KeQueryActiveProcessorCount(NULL);
+    if (g_core_count == 0) return core::Status::NotSupported;
+    if (g_core_count > 64) g_core_count = 64;  // safety cap
+
+    // Allocate array of pointers from non-paged pool
+    g_per_core = static_cast<PerCoreState**>(
+        ExAllocatePoolWithTag(NonPagedPool,
+                              sizeof(PerCoreState*) * g_core_count,
+                              'tnS'));
+    if (!g_per_core) return core::Status::NoMemory;
+    std::memset(g_per_core, 0, sizeof(PerCoreState*) * g_core_count);
+
+    // Allocate each PerCoreState from non-paged pool (must be contiguous
+    // within the struct for aligned VMXON/VMCS regions).
+    for (u32 i = 0; i < g_core_count; ++i) {
+        g_per_core[i] = static_cast<PerCoreState*>(
+            ExAllocatePoolWithTag(NonPagedPool,
+                                  sizeof(PerCoreState),
+                                  'tnS'));
+        if (!g_per_core[i]) {
+            // Rollback
+            for (u32 j = 0; j < i; ++j)
+                ExFreePoolWithTag(g_per_core[j], 'tnS');
+            ExFreePoolWithTag(g_per_core, 'tnS');
+            g_per_core = nullptr;
+            g_core_count = 0;
+            return core::Status::NoMemory;
+        }
+        std::memset(g_per_core[i], 0, sizeof(PerCoreState));
+    }
+
+    // KeGenericCallDpc fires init_core_dpc on ALL processors.
+    // Each core sets up its own VMXON, VMCS, EPT, MSR bitmap.
+    KeGenericCallDpc(init_core_dpc, nullptr);
+
+    // Check if all cores succeeded
+    for (u32 i = 0; i < g_core_count; ++i) {
+        if (!g_per_core[i]->vmxon_active)
+            return g_per_core[i]->last_status;
+    }
 
     return core::Status::Ok;
 }
 
-core::Status configure_vmcs(PerCoreState& s, u64 guest_rip, u64 guest_rsp) {
+// VMXOFF on all cores and free memory.
+inline void teardown_all_cores() {
+    if (!g_per_core) return;
+
+    // VMXOFF on each core via DPC
+    KeGenericCallDpc(teardown_core_dpc, nullptr);
+
+    // Free per-core allocations
+    for (u32 i = 0; i < g_core_count; ++i) {
+        if (g_per_core[i])
+            ExFreePoolWithTag(g_per_core[i], 'tnS');
+    }
+    ExFreePoolWithTag(g_per_core, 'tnS');
+    g_per_core = nullptr;
+    g_core_count = 0;
+}
+
+// Get PerCoreState for a specific processor.
+// Returns nullptr if out of range.
+inline PerCoreState* get_core_state(u32 cpu) noexcept {
+    if (!g_per_core || cpu >= g_core_count) return nullptr;
+    return g_per_core[cpu];
+}
+
+// Get PerCoreState for the current processor.
+inline PerCoreState* get_current_core_state() noexcept {
+    ULONG cpu = KeGetCurrentProcessorNumber();
+    return get_core_state(cpu);
+}
+
+inline u32 active_core_count() noexcept {
+    return g_core_count;
+}
+
+// ── VMCS configuration (called on the target core) ──────────────────
+
+inline core::Status configure_vmcs(PerCoreState& s, u64 guest_rip, u64 guest_rsp) {
     auto caps = core::probe_vmx_capabilities();
     u32 pin  = 0, proc1 = 0, proc2 = 0, exitc = 0, entryc = 0;
     Vmcs::encode_control(0, caps.vmx_basic_pin_ctls,   caps.vmx_basic_pin_ctls,   pin);
@@ -171,4 +357,4 @@ core::Status configure_vmcs(PerCoreState& s, u64 guest_rip, u64 guest_rsp) {
     return core::Status::Ok;
 }
 
-}
+} // namespace sentinel::runtime
