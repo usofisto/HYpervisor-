@@ -1,119 +1,81 @@
+<div align="center">
+
 # SentinelHv
 
-A hardware-assisted Type-1 hypervisor engine built from scratch in C++20 and x86-64 assembly, targeting Intel VT-x with Extended Page Tables (EPT). Designed for dynamic analysis of operating system kernels, syscall interception at the processor level, and transparent memory introspection through EPT-based page hooks.
+**Type-1 Hypervisor Engine | Intel VT-x + EPT**
 
-## What This Project Is
+C++20 / x86-64 Assembly | Windows x64
 
-SentinelHv implements the core components of a bare-metal hypervisor:
+---
 
-- **VMX engine** — full VMCS lifecycle (VMXON, VMCLEAR, VMPTRLD, VMLAUNCH, VMRESUME, VMXOFF) with correct field encoding per Intel SDM Vol 3C Appendix B
-- **EPT subsystem** — four-level extended page table management, 2MB large page splitting, execute-only page hooking for transparent code interception
-- **VM-exit dispatcher** — handles CPUID, CR access, RDMSR/WRMSR, VMCALL (hypercalls), HLT, INVD, and EPT violations with correct guest RIP advancement
-- **MSR bitmap** — intercepts IA32_LSTAR (syscall entry point), IA32_STAR, IA32_FMASK, and SYSENTER MSRs for syscall tracing without modifying guest memory
-- **WDM kernel driver** — complete DriverEntry/Unload, DeviceIoControl handler, symbolic link, and IOCTL interface for loading from user mode
-- **User-mode service** — driver loader via Windows Service Control Manager (SCM) with install/uninstall lifecycle
-- **CLI tool** — `sentinel-cli info` reads CPUID and reports VMX/EPT capability bits; `sentinel-cli install` loads the driver and queries VMX state via IOCTL
-- **Test suite** — 67 unit tests covering VMCS field encoding, control register encoding, exit reason dispatch, MSR bitmap layout, EPT page table structure, syscall interception, and VM-exit CPUID handling
+[English](#english) | [Русский](#русский)
 
-## Architecture
+</div>
+
+---
+
+<a name="english"></a>
+
+## English
+
+### Overview
+
+SentinelHv is a hardware-assisted Type-1 hypervisor engine built from scratch in C++20 and x86-64 assembly. It targets Intel VT-x processors with Extended Page Tables (EPT) support, designed for dynamic analysis of operating system kernels and syscall interception at the processor level.
+
+### Features
+
+- VMX engine with full VMCS lifecycle (VMXON, VMCLEAR, VMPTRLD, VMLAUNCH, VMRESUME, VMXOFF)
+- Extended Page Tables: 4-level hierarchy, 2MB large page splitting, execute-only page hooks
+- VM-exit dispatcher: CPUID, CR0/3/4 access, RDMSR/WRMSR, VMCALL hypercalls, HLT, INVD, EPT violations
+- MSR bitmap: IA32_LSTAR/STAR/FMASK/SYSENTER interception for syscall tracing
+- WDM kernel driver skeleton with IOCTL interface
+- User-mode CLI for CPUID probing and driver management via SCM
+- 67 unit tests (all passing)
+
+### Project Structure
 
 ```
 sentinel-hv/
-├── core/                   Foundation layer
-│   ├── types.hpp           Integer aliases (u8-u64), Status enum, page constants
-│   ├── status.cpp          Status-to-string for diagnostics
-│   ├── cpuid.hpp/cpp       CPUID wrapper, VMX capability probing (user-mode safe)
-│
-├── vmx/                    VMX engine
-│   ├── vmcs_fields.hpp     All 120+ VMCS field encodings per Intel SDM
-│   ├── vmcs.hpp/cpp        VMCS read/write/clear/load, control encoding, field metadata
-│   ├── vmx_asm.S           Intel-syntax x86-64 intrinsics (vmxon, vmclear, vmptrld,
-│                           vmptrst, vmwrite, vmread, vmlaunch, vmresume, vmxoff)
-│
-├── ept/                    Extended Page Tables
-│   ├── ept.hpp/cpp         4-level EPT page table, identity map, large page split,
-│                           execute-only hook, unhook with original permission restore
-│
-├── vmexit/                 VM-exit handling
-│   ├── vmexit.hpp/cpp      Dispatcher for all major exit reasons: CPUID (with VMX
-│                           leaf hiding), CR0/3/4 access (read/write/force-set/force-clear),
-│                           RDMSR/WRMSR (with SYSENTER passthrough), VMCALL hypercalls,
-│                           HLT, INVD, EPT violations
-│
-├── syscall/                Syscall interception
-│   ├── syscall.hpp/cpp     MSR bitmap setup per Intel SDM Vol 3 Section 24.6.9,
-│                           LSTAR/STAR/FMASK/SYSENTER interception, syscall dispatch
-│                           with allow/block/trace/emulate policy per vector
-│
-├── driver/                 WDM kernel driver (requires WDK to build .sys)
-│   ├── ioctl.hpp           IOCTL codes and request/response structures
-│   ├── driver_main.cpp     DriverEntry, IRP_MJ_CREATE/CLOSE/DEVICE_CONTROL, unload
-│   ├── runtime_state.hpp   Per-core VMX state (vmxon region, VMCS, MSR bitmap,
-│                           IO bitmaps, EPT PML4, host stack), VMCS configuration
-│
-├── service/                User-mode driver management
-│   ├── driver_loader.hpp/cpp   SCM-based driver load/unload, DeviceIoControl wrapper
-│
-├── cli/                    Command-line interface
-│   ├── cli.cpp             `info` (CPUID probe), `install` (driver load + IOCTL query)
-│
-├── tests/                  Self-test suite
-│   ├── test_core.cpp       67 tests: CPU identity, VMCS encoding, control encoding,
-│                           exit reasons, MSR bitmap, EPT structure, syscall dispatch,
-│                           VM-exit CPUID handling
-│
-├── Makefile                Build system (MinGW-w64 g++ 15.2.0, x86-64, static linking)
-├── CMakeLists.txt          Alternative CMake build (requires cmake)
+├── core/              Types, status codes, CPUID wrapper
+├── vmx/               VMCS fields, VMCS operations, VT-x asm intrinsics
+├── ept/               EPT page tables, large page split, page hooking
+├── vmexit/            VM-exit handlers (CPUID, CR, MSR, VMCALL, HLT, EPT)
+├── syscall/           MSR bitmap, LSTAR interception, syscall dispatch
+├── driver/            WDM driver (DriverEntry, IOCTL, per-core VMX state)
+├── service/           User-mode driver loader (SCM)
+├── cli/               CLI tool (info, install)
+├── tests/             Self-test suite
+├── Makefile           MinGW-w64 build
+├── CMakeLists.txt     CMake alternative
+└── README.md
 ```
 
-## Building
+### Build
 
-### Requirements
-
-- **Compiler**: MinGW-w64 g++ 15.2.0 or later (x86-64 target)
-- **Platform**: Windows 10/11 x86-64
-- **CPU**: Intel processor with VT-x support (Kaby Lake or newer recommended)
-- **For driver .sys**: Windows Driver Kit (WDK) + Visual Studio 2022 with C++ workload
-
-### Build with Make (primary)
+Requirements: MinGW-w64 g++ (x86-64), Windows 10/11
 
 ```bash
-cd sentinel-hv
+git clone git@github.com:usofisto/HYpervisor-.git
+cd HYpervisor-
 mingw32-make
 ```
 
-Produces:
-- `build/bin/sentinel-cli.exe` — CLI tool (555 KB, statically linked)
-- `build/bin/sentinel-test.exe` — Test suite (298 KB, statically linked)
+Output:
+- `build/bin/sentinel-cli.exe` (555 KB)
+- `build/bin/sentinel-test.exe` (298 KB)
 
-### Build with CMake (alternative)
-
-```bash
-mkdir build && cd build
-cmake .. -G "MinGW Makefiles"
-mingw32-make
-```
-
-### Run Tests
+### Test
 
 ```bash
 mingw32-make test
 ```
 
-Expected output:
-
 ```
 SentinelHv self-test suite
-Built on: Jul 19 2026 16:48:50
-Compiler : 15.2.0
 == test_cpu_identity ==
   intel cpu     : yes
   vmx supported : yes
   ept supported : yes
-  unrestr guest : yes
-  vmx_basic_rev : 0x00000001
-  vmx_region_sz : 4096 bytes
-  ept_cap       : 0x0000000000064141
 == test_vmcs_field_encoding ==
 == test_control_encoding ==
 == test_exit_reasons ==
@@ -125,83 +87,11 @@ Compiler : 15.2.0
 Result: 67 / 67 passed, 0 failed
 ```
 
-### CLI Usage
+### CLI
 
 ```bash
-# Show VMX/EPT capabilities detected via CPUID
 sentinel-cli info
-
-# Load driver and query VMX state via IOCTL (requires SentinelHv.sys)
-sentinel-cli install path\to\SentinelHv.sys
 ```
-
-## How It Works
-
-### VMX Operation Lifecycle
-
-1. **CPUID probe** — check ECX.VMX bit (leaf 1, bit 5) to verify VT-x support
-2. **CR4.VMXE** — set bit 13 of CR4 to enable VMX operation (ring 0 only)
-3. **VMXON** — allocate 4KB-aligned region, write VMX revision ID, execute VMXON
-4. **VMCS setup** — VMCLEAR + VMPTRLD, then VMWRITE all guest/host state fields:
-   - Pin-based, processor-based, secondary execution controls
-   - VM-exit and VM-entry controls
-   - Guest CR0/3/4, RSP, RIP, RFLAGS, segment descriptors
-   - Host CR0/3/4, RSP, RIP, segment selectors
-   - MSR bitmap address, EPT pointer, VPID
-5. **VMLAUNCH** — transition to guest (ring 3) execution
-6. **VM-exit handling** — on each exit, dispatcher reads exit reason from VMCS, handles the event, advances guest RIP, executes VMRESUME
-7. **VMXOFF** — teardown: disable VMX operation, restore host state
-
-### EPT Page Hooking
-
-The EPT hook mechanism works by modifying page permissions at the EPT level rather than guest page tables:
-
-1. **Split large page** — if the target GPA is mapped via a 2MB large PDE, split it into 512 4KB PTEs
-2. **Set execute-only** — mark the target page as Read+Execute (no Write) in EPT
-3. **VM-exit on write** — any write to the hooked page triggers an EPT violation exit
-4. **Unhook** — restore original Read+Write+Execute permissions
-
-This allows transparent code interception without modifying guest memory, making it undetectable to guest software.
-
-### MSR Bitmap and Syscall Interception
-
-The MSR bitmap (4096 bytes, per Intel SDM Vol 3 Section 24.6.9) controls which MSR reads/writes cause VM-exits:
-
-- **Region 0x0000-0x03FF**: Read intercept for MSR 0x00000000-0x00001FFF
-- **Region 0x0400-0x07FF**: Write intercept for MSR 0x00000000-0x00001FFF
-- **Region 0x0800-0x0BFF**: Read intercept for MSR 0xC0000000-0xC0001FFF
-- **Region 0x0C00-0x0FFF**: Write intercept for MSR 0xC0000000-0xC0001FFF
-
-By intercepting IA32_LSTAR (0xC0000082), the hypervisor captures every `syscall` instruction the guest executes, recording the syscall number (RAX) and arguments (RDI, RSI, RDX, R10, R8, R9) without any guest-side modification.
-
-### VM-Exit Handling
-
-| Exit Reason | Handler | Behavior |
-|---|---|---|
-| CPUID (10) | `handle_cpuid` | Forwards to real CPUID, hides VMX leaf 0x480 |
-| CR Access (28) | `handle_cr_access` | Emulates CR0/3/4 read/write/force-set/force-clear |
-| RDMSR (31) | `handle_rdmsr` | Reads real MSR or returns 0 for SYSENTER MSRs |
-| WRMSR (32) | `handle_wrmsr` | Writes real MSR or silently drops SYSENTER writes |
-| VMCALL (18) | `handle_vmcall` | Hypercall dispatch (op in RAX, args in RBX/RCX/RDX) |
-| HLT (12) | `handle_hlt` | Advances RIP by 1 |
-| EPT Violation (48) | `handle_ept_violation` | Stub for EPT-based hooks |
-| INVD (13) | `handle_invd` | Advances RIP by 2 |
-
-### Driver Architecture (WDM)
-
-The kernel driver (`SentinelHv.sys`) exposes a device `\\Device\\SentinelHv0` with symbolic link `\\DosDevices\\SentinelHv0`. User mode communicates via IOCTLs:
-
-| IOCTL | Code | Description |
-|---|---|---|
-| `IOCTL_SENTINEL_GET_INFO` | 0x800 | Query VMX capabilities, revision, EPT support |
-| `IOCTL_SENTINEL_VMX_START` | 0x801 | Start VMX on a specific CPU core |
-| `IOCTL_SENTINEL_VMX_STOP` | 0x802 | Stop VMX and restore host state |
-| `IOCTL_SENTINEL_HYPERCALL` | 0x803 | Issue a VMCALL hypercall |
-| `IOCTL_SENTINEL_EPT_HOOK` | 0x804 | Hook a guest physical page via EPT |
-
-## Testing in User Mode
-
-The test suite runs entirely in user mode (ring 3). VMX MSRs are read via CPUID-based heuristics since RDMSR on VMX-specific MSRs (0x480-0x48C) requires ring 0. The CLI `info` command uses the same user-mode-safe probing:
 
 ```
 CPU       : Intel
@@ -213,22 +103,165 @@ Revision  : 0x00000001
 EPT caps  : 0x0000000000064141
 ```
 
-For full VMX operation (VMXON, VMLAUNCH, VMRESUME), the kernel driver must be loaded with administrator privileges. The driver reads VMX MSRs directly via RDMSR in ring 0.
+### How It Works
 
-## Known Limitations
+**VMX lifecycle:** CPUID probe -> CR4.VMXE -> VMXON -> VMCLEAR/VMPTRLD -> VMWRITE guest/host state -> VMLAUNCH -> VM-exit loop (read reason, dispatch, advance RIP, VMRESUME) -> VMXOFF
 
-- **No kernel driver binary** — building `SentinelHv.sys` requires WDK and Visual Studio 2022 with the C++ kernel workload. The driver source compiles under `cl /kernel` but the Makefile build only produces user-mode binaries.
-- **User-mode VMX stubs** — the assembly stubs (vmxon, vmlaunch, etc.) are present and correctly encoded but will fault if called from ring 3. They are designed for ring 0 execution inside the driver.
-- **Single-core** — the current implementation targets a single CPU core. Multi-core support requires per-core VMCS regions and IPI-based VMXON coordination.
-- **No guest image** — this is a hypervisor engine, not a full hypervisor with a guest payload. A guest bootloader/OS image would need to be provided separately.
+**EPT hooking:** Split 2MB large page into 512x 4KB pages -> mark target page as execute-only (NX) -> any write triggers EPT violation VM-exit -> unhook restores original permissions
 
-## Technical References
+**Syscall interception:** MSR bitmap intercepts IA32_LSTAR writes -> every `syscall` instruction triggers VM-exit -> handler records syscall number (RAX) and arguments (RDI, RSI, RDX, R10, R8, R9)
 
-- Intel 64 and IA-32 Architectures Software Developer's Manual, Volume 3C, Chapters 23-33 (VMX)
-- Intel SDM Vol 3C, Appendix B: Field Encoding in VMCS
-- Intel SDM Vol 3, Section 24.6.9: MSR Bitmaps
-- Intel SDM Vol 3, Section 28.2: EPT Translation
+### VM-Exit Handlers
 
-## License
+| Exit | Reason | Handler |
+|------|--------|---------|
+| 10 | CPUID | Forward to real CPUID, hide VMX leaf |
+| 12 | HLT | Advance RIP by 1 |
+| 18 | VMCALL | Hypercall dispatch |
+| 28 | CR Access | Emulate CR0/3/4 read/write |
+| 31 | RDMSR | Read real MSR or return 0 |
+| 32 | WRMSR | Write real MSR or drop |
+| 48 | EPT Violation | Stub for page hooks |
 
-This project is provided as-is for educational and research purposes.
+### Known Limitations
+
+- Kernel driver (.sys) requires WDK + VS2022 to build
+- VMX assembly stubs fault in ring 3 (designed for ring 0 driver)
+- Single-core only (multi-core needs per-core VMCS + IPI coordination)
+- No guest payload (hypervisor engine only)
+
+### References
+
+- Intel SDM Vol 3C, Chapters 23-33 (VMX)
+- Intel SDM Vol 3C, Appendix B (VMCS Field Encoding)
+- Intel SDM Vol 3, Section 24.6.9 (MSR Bitmaps)
+- Intel SDM Vol 3, Section 28.2 (EPT Translation)
+
+---
+
+<a name="русский"></a>
+
+## Русский
+
+### Обзор
+
+SentinelHv — аппаратный гипервизор первого типа (Type-1), написанный с нуля на C++20 и x86-64 ассемблере. Работает на процессорах Intel с поддержкой VT-x и расширенных таблиц страниц (EPT). Предназначен для динамического анализа ядра ОС и перехвата системных вызовов на уровне процессора.
+
+### Возможности
+
+- VMX-движок с полным жизненным циклом VMCS (VMXON, VMCLEAR, VMPTRLD, VMLAUNCH, VMRESUME, VMXOFF)
+- Расширенные таблицы страниц (EPT): 4-уровневая иерархия, разбиение 2МБ страниц, execute-only хуки
+- Диспетчер VM-exit: CPUID, доступ к CR0/3/4, RDMSR/WRMSR, VMCALL гипервызовы, HLT, INVD, EPT-нарушения
+- MSR-битмап: перехват IA32_LSTAR/STAR/FMASK/SYSENTER для трассировки системных вызовов
+- WDM-драйвер ядра с IOCTL-интерфейсом
+- CLI-утилита для проверки CPUID и управления драйвером через SCM
+- 67 модульных тестов (все проходят)
+
+### Структура проекта
+
+```
+sentinel-hv/
+├── core/              Типы, коды статусов, обёртка CPUID
+├── vmx/               Поля VMCS, операции VMCS, VT-x ассемблерные интринсики
+├── ept/               EPT таблицы страниц, разбиение large page, хуки страниц
+├── vmexit/            Обработчики VM-exit (CPUID, CR, MSR, VMCALL, HLT, EPT)
+├── syscall/           MSR-битмап, перехват LSTAR, диспетчер системных вызовов
+├── driver/            WDM-драйвер (DriverEntry, IOCTL, per-core VMX состояние)
+├── service/           Загрузчик драйвера из user-mode (SCM)
+├── cli/               CLI-утилита (info, install)
+├── tests/             Набор тестов
+├── Makefile           Сборка MinGW-w64
+├── CMakeLists.txt     Альтернатива CMake
+└── README.md
+```
+
+### Сборка
+
+Требования: MinGW-w64 g++ (x86-64), Windows 10/11
+
+```bash
+git clone git@github.com:usofisto/HYpervisor-.git
+cd HYpervisor-
+mingw32-make
+```
+
+Результат:
+- `build/bin/sentinel-cli.exe` (555 КБ)
+- `build/bin/sentinel-test.exe` (298 КБ)
+
+### Тесты
+
+```bash
+mingw32-make test
+```
+
+```
+SentinelHv self-test suite
+== test_cpu_identity ==
+  intel cpu     : yes
+  vmx supported : yes
+  ept supported : yes
+== test_vmcs_field_encoding ==
+== test_control_encoding ==
+== test_exit_reasons ==
+== test_msr_bitmap ==
+== test_ept_split ==
+== test_syscall_dispatch ==
+== test_vmexit_cpuid ==
+
+Result: 67 / 67 passed, 0 failed
+```
+
+### CLI
+
+```bash
+sentinel-cli info
+```
+
+```
+CPU       : Intel
+VMX       : supported
+EPT       : supported
+UGuest    : yes
+Region    : 4096 bytes
+Revision  : 0x00000001
+EPT caps  : 0x0000000000064141
+```
+
+### Принцип работы
+
+**Жизненный цикл VMX:** Проверка CPUID -> CR4.VMXE -> VMXON -> VMCLEAR/VMPTRLD -> VMWRITE состояния guest/host -> VMLAUNCH -> цикл VM-exit (чтение причины, обработка, продвижение RIP, VMRESUME) -> VMXOFF
+
+**Хуки EPT:** Разбиение 2МБ large page на 512x 4КБ страниц -> пометить целевую страницу как execute-only (NX) -> любая запись вызывает VM-exit EPT violation -> unhook восстанавливает оригинальные права
+
+**Перехват системных вызовов:** MSR-битмап перехватывает запись в IA32_LSTAR -> каждая инструкция `syscall` вызывает VM-exit -> обработчик записывает номер вызова (RAX) и аргументы (RDI, RSI, RDX, R10, R8, R9)
+
+### Обработчики VM-Exit
+
+| Выход | Причина | Обработчик |
+|-------|---------|------------|
+| 10 | CPUID | Проброс к реальному CPUID, скрытие VMX leaf |
+| 12 | HLT | Продвижение RIP на 1 |
+| 18 | VMCALL | Диспетчер гипервызовов |
+| 28 | CR Access | Эмуляция чтения/записи CR0/3/4 |
+| 31 | RDMSR | Чтение реального MSR или возврат 0 |
+| 32 | WRMSR | Запись реального MSR или сброс |
+| 48 | EPT Violation | Заглушка для хуков страниц |
+
+### Известные ограничения
+
+- Сборка ядерного драйвера (.sys) требует WDK + VS2022
+- Ассемблерные VT-x стабы падают в ring 3 (предназначены для ring 0 драйвера)
+- Только одно ядро (мультиядерность требует per-core VMCS + IPI координацию)
+- Нет гипервизируемого гостя (только движок гипервизора)
+
+### Ссылки
+
+- Intel SDM Vol 3C, Главы 23-33 (VMX)
+- Intel SDM Vol 3C, Приложение B (Кодировка полей VMCS)
+- Intel SDM Vol 3, Раздел 24.6.9 (MSR-битмапы)
+- Intel SDM Vol 3, Раздел 28.2 (EPT трансляция)
+
+### Лицензия
+
+Проект предоставлен как есть, в образовательных и исследовательских целях.
