@@ -143,6 +143,19 @@ const char* Vmcs::field_name(VmcsField f) noexcept {
         case VmcsField::CR0ReadShadow: return "CR0ReadShadow";
         case VmcsField::CR4ReadShadow: return "CR4ReadShadow";
         case VmcsField::VPID: return "VPID";
+        case VmcsField::GuestESBase: return "GuestESBase";
+        case VmcsField::GuestCSBase: return "GuestCSBase";
+        case VmcsField::GuestSSBase: return "GuestSSBase";
+        case VmcsField::GuestDSBase: return "GuestDSBase";
+        case VmcsField::GuestFSBase: return "GuestFSBase";
+        case VmcsField::GuestGSBase: return "GuestGSBase";
+        case VmcsField::GuestLDTRBase: return "GuestLDTRBase";
+        case VmcsField::GuestTRBase: return "GuestTRBase";
+        case VmcsField::GuestGDTRBase: return "GuestGDTRBase";
+        case VmcsField::GuestIDTRBase: return "GuestIDTRBase";
+        case VmcsField::HostFSBase: return "HostFSBase";
+        case VmcsField::HostGSBase: return "HostGSBase";
+        case VmcsField::HostTRBase: return "HostTRBase";
         default: return "Unknown";
     }
 }
@@ -183,6 +196,19 @@ const char* Vmcs::exit_reason_name(u16 reason) noexcept {
         case VmxExitReason::Invpcid: return "Invpcid";
         case VmxExitReason::Xsaves: return "Xsaves";
         case VmxExitReason::Xrstors: return "Xrstors";
+        case VmxExitReason::INIT: return "INIT";
+        case VmxExitReason::SIPI: return "SIPI";
+        case VmxExitReason::IOTaskSwitch: return "IOTaskSwitch";
+        case VmxExitReason::Vmclear: return "Vmclear";
+        case VmxExitReason::Vmlaunch: return "Vmlaunch";
+        case VmxExitReason::Vmptrld: return "Vmptrld";
+        case VmxExitReason::Vmptrst: return "Vmptrst";
+        case VmxExitReason::Vmread: return "Vmread";
+        case VmxExitReason::Vmresume: return "Vmresume";
+        case VmxExitReason::Vmwrite: return "Vmwrite";
+        case VmxExitReason::Vmxoff: return "Vmxoff";
+        case VmxExitReason::VmEntryFailureMachineCheck: return "VmEntryFailureMachineCheck";
+        case VmxExitReason::VirtualizedEoi: return "VirtualizedEoi";
         default: return "Unknown";
     }
 }
