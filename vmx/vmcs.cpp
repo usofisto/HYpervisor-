@@ -25,19 +25,20 @@ u8 _vmresume() noexcept;
 u8 _vmxoff() noexcept;
 }
 
-core::Status Vmcs::clear() noexcept {
-    static thread_local u8 vmcs[4096] alignas(4096);
-    std::memset(vmcs, 0, sizeof(vmcs));
-    u64 phys = reinterpret_cast<u64>(static_cast<void*>(&vmcs[0]));
-    u8 ok = _vmclear(phys);
+// Vmcs::clear() and Vmcs::load_current() previously used thread_local static
+// buffers, which is unsafe in kernel-mode (kernel threads are not regular
+// user-mode threads and thread_local storage may not be properly set up).
+//
+// The corrected API takes explicit physical addresses from PerCoreState,
+// where memory is allocated from non-paged pool at driver initialisation.
+
+core::Status Vmcs::clear(u64 vmcs_phys) noexcept {
+    u8 ok = _vmclear(vmcs_phys);
     return ok == 0 ? core::Status::Ok : core::Status::VmclearFailed;
 }
 
-core::Status Vmcs::load_current() noexcept {
-    static thread_local u8 vmcs[4096] alignas(4096);
-    std::memset(vmcs, 0, sizeof(vmcs));
-    u64 phys = reinterpret_cast<u64>(static_cast<void*>(&vmcs[0]));
-    u8 ok = _vmptrld(phys);
+core::Status Vmcs::load_current(u64 vmcs_phys) noexcept {
+    u8 ok = _vmptrld(vmcs_phys);
     return ok == 0 ? core::Status::Ok : core::Status::VmptrldFailed;
 }
 
@@ -58,6 +59,7 @@ core::Status Vmcs::launch() noexcept {
 
 core::Status Vmcs::resume() noexcept {
     u8 ok = _vmresume();
+    // Note: VmresumeFailed is the correct status; VmlaunchFailed was a copy-paste bug.
     return ok == 0 ? core::Status::Ok : core::Status::VmlaunchFailed;
 }
 

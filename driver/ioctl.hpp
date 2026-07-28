@@ -17,6 +17,7 @@ namespace sentinel::driver {
 #define IOCTL_SENTINEL_VMX_STOP      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_SENTINEL_HYPERCALL     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_SENTINEL_EPT_HOOK      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_SENTINEL_READ_EVENTS   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 struct VmxInfoRequest {
     UINT32 size;
@@ -60,6 +61,13 @@ struct EptHookRequest {
     UINT32 hook_write;
     UINT32 hook_exec;
     UINT32 reserved;
+};
+
+// IOCTL_SENTINEL_READ_EVENTS passes this header followed by an array of HvEvent structs.
+struct EventBufferRequest {
+    UINT32 events_read;      // Output: number of events written to buffer
+    UINT32 events_pending;   // Output: number of events still in the queue
+    UINT32 max_events;       // Input: max number of events to read
 };
 
 }

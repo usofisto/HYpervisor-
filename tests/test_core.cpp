@@ -126,11 +126,12 @@ static void test_ept_split() {
     auto st = init(s, pml4_phys);
     CHECK(st == Status::Ok);
     CHECK(s.pml4_phys == pml4_phys);
-    CHECK(s.ready == true);
+    CHECK(s.ready == false); // will be true after build_identity_map
     CHECK(s.pml4 == &pml4);
 
     st = build_identity_map(s);
     CHECK(st == Status::Ok);
+    CHECK(s.ready == true);
 
     // Test PTE flags
     CHECK(EptPte::Read    == 0x01u);
@@ -150,30 +151,37 @@ static void test_ept_split() {
     CHECK(s.pml4_phys == pml4b_phys);
 
     // Test ept_mt_for
-    CHECK(ept_mt_for(0) == 6); // WB
-    CHECK(ept_mt_for(1) == 4); // WT
-    CHECK(ept_mt_for(6) == 6); // WB
+    CHECK(ept_mt_for(0) == 0); // UC
+    CHECK(ept_mt_for(1) == 4); // WC
+    CHECK(ept_mt_for(6) == 0); // UC-
+    CHECK(ept_mt_for(7) == 6); // WB
 
     // Test hook state defaults
-    CHECK(s.hook_pte == nullptr);
-    CHECK(s.hook_guest_phys == 0);
-    CHECK(s.hook_real_pfn == 0);
+    CHECK(s.hook_count == 0);
+    CHECK(!is_hooked(s, 0x1000));
 
     // Test unhook with no hook active
-    st = unhook_page(s);
-    CHECK(st == Status::Ok);
+    st = unhook_page_by_gpa(s, 0x1000);
+    CHECK(st == Status::NotEnabled);
 }
 
 static void test_syscall_dispatch() {
     std::printf("== test_syscall_dispatch ==\n");
     SyscallEvent ev{};
-    auto st = dispatch_syscall(0, 0, 0, 0, 0, 0, 0, 0, ev);
+    // Test a tracing syscall: NtCreateFile is 0x05B in Win10
+    auto st = dispatch_syscall(0, 0x05B, 0, 0, 0, 0, 0, 0, ev);
     CHECK(st == Status::Ok);
     CHECK(ev.action == SyscallAction::Trace);
-    CHECK(std::strcmp(syscall_name(0),   "read") == 0);
-    CHECK(std::strcmp(syscall_name(9),   "mmap") == 0);
-    CHECK(std::strcmp(syscall_name(59),  "execve") == 0);
-    CHECK(std::strcmp(syscall_name(231), "exit_group") == 0);
+    CHECK(std::strcmp(syscall_name(0x05B), "NtCreateFile") == 0);
+    
+    // Test an allow syscall: NtAccessCheck (0x000)
+    st = dispatch_syscall(0, 0x000, 0, 0, 0, 0, 0, 0, ev);
+    CHECK(st == Status::Ok);
+    CHECK(ev.action == SyscallAction::Allow);
+    CHECK(std::strcmp(syscall_name(0), "NtAccessCheck") == 0);
+    
+    // Out of bounds check
+    CHECK(std::strcmp(syscall_name(9999), "NtUnknown") == 0);
 }
 
 static void test_vmexit_cpuid() {

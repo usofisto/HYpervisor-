@@ -6,6 +6,7 @@
 
 #include "ioctl.hpp"
 #include "runtime_state.hpp"
+#include "event_log.hpp"
 
 #ifdef _KERNEL_MODE
 
@@ -54,8 +55,16 @@ extern "C" NTSTATUS DriverEntry(
     //   - allocates VMXON/VMCS regions with physical addresses
     //   - sets up EPT identity map and MSR bitmap
     //   - executes VMXON on the owning core
+    status = sentinel::driver::event_log_init();
+    if (!NT_SUCCESS(status)) {
+        IoDeleteSymbolicLink(&symlink);
+        IoDeleteDevice(g_DeviceObject);
+        return status;
+    }
+
     status = sentinel::runtime::init_all_cores();
     if (!NT_SUCCESS(status)) {
+        sentinel::driver::event_log_destroy();
         IoDeleteSymbolicLink(&symlink);
         IoDeleteDevice(g_DeviceObject);
         return status;
@@ -72,6 +81,7 @@ static void SentinelUnload(_In_ PDRIVER_OBJECT DriverObject) {
 
     // VMXOFF on every core, free per-core state
     sentinel::runtime::teardown_all_cores();
+    sentinel::driver::event_log_destroy();
 
     UNICODE_STRING symlink;
     RtlInitUnicodeString(&symlink, sentinel::driver::SENTINEL_SYMLINK_NAME);
@@ -183,9 +193,34 @@ static NTSTATUS SentinelDeviceControl(PDEVICE_OBJECT, PIRP Irp) {
 
         core::Status st = core::Status::NotImplemented;
         if (req->hook_exec && !req->hook_write) {
-            st = sentinel::ept::hook_page_execute_only(s->ept, req->guest_phys);
+            st = sentinel::ept::hook_page_execute_only_ex(s->ept, req->guest_phys);
         }
         status = (st == core::Status::Ok) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+        break;
+    }
+
+    // ── READ_EVENTS: fetch event log ──────────────────────────────
+    case sentinel::driver::IOCTL_SENTINEL_READ_EVENTS: {
+        auto* req = (sentinel::driver::EventBufferRequest*)Irp->AssociatedIrp.SystemBuffer;
+        if (!req) { status = STATUS_BUFFER_TOO_SMALL; break; }
+
+        ULONG in_len = irpSp->Parameters.DeviceIoControl.InputBufferLength;
+        ULONG out_len = irpSp->Parameters.DeviceIoControl.OutputBufferLength;
+        ULONG max_ev = req->max_events;
+        
+        if (in_len < sizeof(sentinel::driver::EventBufferRequest) || 
+            out_len < sizeof(sentinel::driver::EventBufferRequest) + max_ev * sizeof(sentinel::driver::HvEvent)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+
+        sentinel::driver::HvEvent* events = (sentinel::driver::HvEvent*)(req + 1);
+        
+        req->events_read = sentinel::driver::event_log_drain(events, max_ev);
+        req->events_pending = sentinel::driver::event_log_pending();
+        
+        bytes = sizeof(sentinel::driver::EventBufferRequest) + req->events_read * sizeof(sentinel::driver::HvEvent);
+        status = STATUS_SUCCESS;
         break;
     }
 

@@ -1,31 +1,25 @@
-name: Build & Test
+name: SentinelHv Build & Test
 
 on:
   push:
-    branches: [main]
+    branches: [ "main" ]
   pull_request:
-    branches: [main]
+    branches: [ "main" ]
 
 jobs:
   build:
     runs-on: windows-latest
+    
     steps:
-      - uses: actions/checkout@v4
+    - uses: actions/checkout@v3
 
-      - name: Setup MinGW-w64
-        uses: bwoodsend/setup-winlibs-action@v1
-        with:
-          tag: latest
-          add_to_path: true
+    - name: Setup MinGW-w64
+      uses: egor-tensin/setup-mingw@v2
+      with:
+        platform: x64
 
-      - name: Build
-        run: mingw32-make
+    - name: Build SentinelHv
+      run: mingw32-make
 
-      - name: Run tests
-        run: mingw32-make test
-
-      - name: Upload binaries
-        uses: actions/upload-artifact@v4
-        with:
-          name: sentinel-hv
-          path: build/bin/*.exe
+    - name: Run Unit Tests
+      run: mingw32-make test

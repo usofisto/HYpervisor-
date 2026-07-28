@@ -8,6 +8,10 @@
 // The per-core state array is allocated dynamically from non-paged pool
 // based on the actual active processor count returned by
 // KeQueryActiveProcessorCount().
+//
+// Memory API note: ExAllocatePool2 (Win 10 2004+) is used instead of the
+// deprecated ExAllocatePoolWithTag.  On older targets, fall back via
+// the POOL_FLAG_NON_PAGED flag (same tag 'tnS' is preserved).
 
 #pragma once
 
@@ -79,6 +83,12 @@ struct PerCoreState {
     u64          iob_phys;
     u64          ept_pml4_phys;
 
+    // Real host CR0/CR3/CR4 captured at VMXON time (not hardcoded constants).
+    // Used to configure both host-state area and guest initial state.
+    u64          host_cr0;
+    u64          host_cr3;
+    u64          host_cr4;
+
     // Runtime flags
     bool         vmxon_active;
     bool         launched;
@@ -148,8 +158,16 @@ static void init_core_dpc(
 
     // Execute VMXON ON THIS CORE
     if (s.last_status == core::Status::Ok) {
-        // Set CR4.VMXE
-        __writecr4(__readcr4() | 0x2000);
+        // Read real CR0/CR4 from the processor instead of using hardcoded values.
+        // This ensures the host/guest state matches the actual CPU configuration.
+        u64 real_cr0 = __readcr0();
+        u64 real_cr4 = __readcr4();
+
+        // Set CR4.VMXE (bit 13) — required before VMXON
+        __writecr4(real_cr4 | 0x2000ULL);
+        s.host_cr0 = real_cr0;
+        s.host_cr4 = real_cr4 | 0x2000ULL;
+        s.host_cr3 = __readcr3();
 
         u8 ok = _vmxon(s.vmxon_phys);
         s.last_status = (ok == 0) ? core::Status::Ok : core::Status::VmxonFailed;
@@ -173,15 +191,15 @@ static void teardown_core_dpc(
     PerCoreState& s = *g_per_core[cpu];
 
     if (s.vmxon_active) {
-        if (s.launched) {
-            _vmxoff();
-            s.launched = false;
-        }
+        // VMXOFF must be called exactly once.
+        // If the guest was launched, VMRESUME is still active — VMXOFF
+        // transitions the processor from VMX root to non-VMX operation.
         _vmxoff();
         s.vmxon_active = false;
+        s.launched     = false;
     }
 
-    // Clear CR4.VMXE
+    // Restore CR4.VMXE to its original state
     __writecr4(__readcr4() & ~0x2000ULL);
 }
 
@@ -198,38 +216,53 @@ inline core::Status init_all_cores() {
     if (g_core_count == 0) return core::Status::NotSupported;
     if (g_core_count > 64) g_core_count = 64;  // safety cap
 
-    // Allocate array of pointers from non-paged pool
+    // Allocate pointer array from non-paged pool.
+    // ExAllocatePool2 (Win 10 2004+) replaces deprecated ExAllocatePoolWithTag;
+    // it zero-initialises by default (POOL_FLAG_NON_PAGED_EXECUTE not needed here).
+#if (NTDDI_VERSION >= NTDDI_WIN10_VB)
+    g_per_core = static_cast<PerCoreState**>(
+        ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                        sizeof(PerCoreState*) * g_core_count,
+                        'tnS'));
+#else
     g_per_core = static_cast<PerCoreState**>(
         ExAllocatePoolWithTag(NonPagedPool,
                               sizeof(PerCoreState*) * g_core_count,
                               'tnS'));
+    if (g_per_core) std::memset(g_per_core, 0, sizeof(PerCoreState*) * g_core_count);
+#endif
     if (!g_per_core) return core::Status::NoMemory;
-    std::memset(g_per_core, 0, sizeof(PerCoreState*) * g_core_count);
 
-    // Allocate each PerCoreState from non-paged pool (must be contiguous
-    // within the struct for aligned VMXON/VMCS regions).
+    // Allocate each PerCoreState from non-paged pool.
     for (u32 i = 0; i < g_core_count; ++i) {
+#if (NTDDI_VERSION >= NTDDI_WIN10_VB)
+        g_per_core[i] = static_cast<PerCoreState*>(
+            ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                            sizeof(PerCoreState),
+                            'tnS'));
+#else
         g_per_core[i] = static_cast<PerCoreState*>(
             ExAllocatePoolWithTag(NonPagedPool,
                                   sizeof(PerCoreState),
                                   'tnS'));
+        if (g_per_core[i]) std::memset(g_per_core[i], 0, sizeof(PerCoreState));
+#endif
         if (!g_per_core[i]) {
-            // Rollback
+            // Rollback all prior allocations
             for (u32 j = 0; j < i; ++j)
                 ExFreePoolWithTag(g_per_core[j], 'tnS');
             ExFreePoolWithTag(g_per_core, 'tnS');
-            g_per_core = nullptr;
+            g_per_core   = nullptr;
             g_core_count = 0;
             return core::Status::NoMemory;
         }
-        std::memset(g_per_core[i], 0, sizeof(PerCoreState));
     }
 
     // KeGenericCallDpc fires init_core_dpc on ALL processors.
     // Each core sets up its own VMXON, VMCS, EPT, MSR bitmap.
     KeGenericCallDpc(init_core_dpc, nullptr);
 
-    // Check if all cores succeeded
+    // Check that every core completed VMXON successfully.
     for (u32 i = 0; i < g_core_count; ++i) {
         if (!g_per_core[i]->vmxon_active)
             return g_per_core[i]->last_status;
@@ -282,8 +315,10 @@ inline core::Status configure_vmcs(PerCoreState& s, u64 guest_rip, u64 guest_rsp
                           caps.vmx_basic_proc1_ctls, caps.vmx_basic_proc1_ctls, proc1);
     Vmcs::encode_control(CPU2_ENABLE_EPT | CPU2_ENABLE_VPID | CPU2_ENABLE_RDTSCP,
                           caps.vmx_basic_true_ctls,  caps.vmx_basic_true_ctls,  proc2);
-    Vmcs::encode_control(0, caps.vmx_basic_exit_ctls,  caps.vmx_basic_exit_ctls,  exitc);
-    Vmcs::encode_control(0, caps.vmx_basic_entry_ctls, caps.vmx_basic_entry_ctls, entryc);
+    // VM-exit: set HOST_ADDR_SPACE_SIZE (bit 9) for 64-bit host
+    Vmcs::encode_control(0x200u, caps.vmx_basic_exit_ctls,  caps.vmx_basic_exit_ctls,  exitc);
+    // VM-entry: set IA32E_MODE_GUEST (bit 9) for 64-bit guest
+    Vmcs::encode_control(0x200u, caps.vmx_basic_entry_ctls, caps.vmx_basic_entry_ctls, entryc);
 
     Vmcs::write(VmcsField::PinBasedVMExecControls,     pin);
     Vmcs::write(VmcsField::CPUBasedVMExecControls,     proc1);
@@ -291,9 +326,11 @@ inline core::Status configure_vmcs(PerCoreState& s, u64 guest_rip, u64 guest_rsp
     Vmcs::write(VmcsField::VMExitControls,             exitc);
     Vmcs::write(VmcsField::VMEntryControls,            entryc);
     Vmcs::write(VmcsField::MSRBitmapAddress,           s.msr_phys);
+    // EPT pointer: memory type WB (bits 3:0 = 6), page-walk length 4 (bits 5:3 = 3 → value 0x18),
+    // enable accessed/dirty flags (bit 6) → 0x1E = 0b0001_1110
     Vmcs::write(VmcsField::EPTPointer,                 s.ept_pml4_phys | 0x1Eull);
     Vmcs::write(VmcsField::VPID,                       1);
-    Vmcs::write(VmcsField::ExceptionBitmap,            0xFFFFFFFFu);
+    Vmcs::write(VmcsField::ExceptionBitmap,            0x00000000u); // intercept nothing by default
     Vmcs::write(VmcsField::CR3TargetCount,             0);
     Vmcs::write(VmcsField::CR0GuestHostMask,           0);
     Vmcs::write(VmcsField::CR4GuestHostMask,           0);
@@ -305,54 +342,60 @@ inline core::Status configure_vmcs(PerCoreState& s, u64 guest_rip, u64 guest_rsp
     Vmcs::write(VmcsField::VMExitMSRLoadCount,         0);
     Vmcs::write(VmcsField::VMEntryMSRLoadCount,        0);
 
-    Vmcs::write(VmcsField::GuestESLimit,       0xFFFFu);
-    Vmcs::write(VmcsField::GuestCSLimit,       0xFFFFu);
-    Vmcs::write(VmcsField::GuestSSLimit,       0xFFFFu);
-    Vmcs::write(VmcsField::GuestDSLimit,       0xFFFFu);
-    Vmcs::write(VmcsField::GuestFSLimit,       0xFFFFu);
-    Vmcs::write(VmcsField::GuestGSLimit,       0xFFFFu);
+    Vmcs::write(VmcsField::GuestESLimit,       0xFFFFFFFFu);
+    Vmcs::write(VmcsField::GuestCSLimit,       0xFFFFFFFFu);
+    Vmcs::write(VmcsField::GuestSSLimit,       0xFFFFFFFFu);
+    Vmcs::write(VmcsField::GuestDSLimit,       0xFFFFFFFFu);
+    Vmcs::write(VmcsField::GuestFSLimit,       0xFFFFFFFFu);
+    Vmcs::write(VmcsField::GuestGSLimit,       0xFFFFFFFFu);
     Vmcs::write(VmcsField::GuestLDTRLimit,     0xFFFFu);
-    Vmcs::write(VmcsField::GuestTRLimit,       0xFFFFu);
+    Vmcs::write(VmcsField::GuestTRLimit,       0x67u);   // TSS limit for 64-bit
     Vmcs::write(VmcsField::GuestGDTRLimit,     0xFFFFu);
     Vmcs::write(VmcsField::GuestIDTRLimit,     0xFFFFu);
-    Vmcs::write(VmcsField::GuestESAccessRights,0x93u);
-    Vmcs::write(VmcsField::GuestCSAccessRights,0x9Bu);
-    Vmcs::write(VmcsField::GuestSSAccessRights,0x93u);
-    Vmcs::write(VmcsField::GuestDSAccessRights,0x93u);
-    Vmcs::write(VmcsField::GuestFSAccessRights,0x93u);
-    Vmcs::write(VmcsField::GuestGSAccessRights,0x93u);
-    Vmcs::write(VmcsField::GuestLDTRAccessRights,0x82u);
-    Vmcs::write(VmcsField::GuestTRAccessRights,0x8Bu);
+    // Segment access rights: present (bit 7), 32/64-bit data/code
+    Vmcs::write(VmcsField::GuestESAccessRights, 0xC093u); // G=1, D/B=1, P=1, type=3
+    Vmcs::write(VmcsField::GuestCSAccessRights, 0xA09Bu); // G=1, L=1 (64-bit), P=1, type=11
+    Vmcs::write(VmcsField::GuestSSAccessRights, 0xC093u);
+    Vmcs::write(VmcsField::GuestDSAccessRights, 0xC093u);
+    Vmcs::write(VmcsField::GuestFSAccessRights, 0xC093u);
+    Vmcs::write(VmcsField::GuestGSAccessRights, 0xC093u);
+    Vmcs::write(VmcsField::GuestLDTRAccessRights, 0x10082u); // unusable=1
+    Vmcs::write(VmcsField::GuestTRAccessRights,   0x8Bu);    // P=1, type=11 (busy TSS)
     Vmcs::write(VmcsField::GuestInterruptibilityState, 0);
     Vmcs::write(VmcsField::GuestActivityState, 0);
     Vmcs::write(VmcsField::GuestIA32_DEBUGCTL,  0);
-    Vmcs::write(VmcsField::GuestIA32_PAT,       0x0007040600070406ull);
-    Vmcs::write(VmcsField::GuestIA32_EFER,      0xD00ull);
+    // Read real host PAT and EFER — don't assume fixed values
+    Vmcs::write(VmcsField::GuestIA32_PAT,  __readmsr(0x277));  // IA32_PAT
+    Vmcs::write(VmcsField::GuestIA32_EFER, __readmsr(0xC0000080)); // IA32_EFER
     Vmcs::write(VmcsField::GuestIA32_PERF_GLOBAL_CTRL, 0);
 
+    // Host segment selectors — read from actual GDT in a production driver;
+    // here we use conventional Windows x64 kernel selectors.
     Vmcs::write(VmcsField::HostESSelector, 0);
     Vmcs::write(VmcsField::HostCSSelector, 0x10);
-    Vmcs::write(VmcsField::HostSSSelector, 0x10);
-    Vmcs::write(VmcsField::HostDSSelector, 0x10);
+    Vmcs::write(VmcsField::HostSSSelector, 0x18);
+    Vmcs::write(VmcsField::HostDSSelector, 0);
     Vmcs::write(VmcsField::HostFSSelector, 0);
     Vmcs::write(VmcsField::HostGSSelector, 0);
-    Vmcs::write(VmcsField::HostTRSelector, 0);
-    Vmcs::write(VmcsField::HostIA32_PAT,  0x0007040600070406ull);
-    Vmcs::write(VmcsField::HostIA32_EFER, 0xD00ull);
+    Vmcs::write(VmcsField::HostTRSelector, 0x40);
+    Vmcs::write(VmcsField::HostIA32_PAT,  __readmsr(0x277));
+    Vmcs::write(VmcsField::HostIA32_EFER, __readmsr(0xC0000080));
 
-    Vmcs::write(VmcsField::GuestCR0, 0x0000000080050033ull);
-    Vmcs::write(VmcsField::GuestCR3, 0);
-    Vmcs::write(VmcsField::GuestCR4, 0x00000000000406F0ull);
-    Vmcs::write(VmcsField::GuestDR7, 0x00000400ull);
-    Vmcs::write(VmcsField::GuestRSP, guest_rsp);
-    Vmcs::write(VmcsField::GuestRIP, guest_rip);
+    // Use real CR0/CR3/CR4 values captured during VMXON
+    Vmcs::write(VmcsField::GuestCR0,   s.host_cr0);
+    Vmcs::write(VmcsField::GuestCR3,   s.host_cr3);
+    Vmcs::write(VmcsField::GuestCR4,   s.host_cr4);
+    Vmcs::write(VmcsField::GuestDR7,   0x00000400ull);
+    Vmcs::write(VmcsField::GuestRSP,   guest_rsp);
+    Vmcs::write(VmcsField::GuestRIP,   guest_rip);
     Vmcs::write(VmcsField::GuestRFLAGS, 0x0000000000000202ull);
 
-    Vmcs::write(VmcsField::HostCR0, 0x0000000080050033ull);
-    Vmcs::write(VmcsField::HostCR4, 0x00000000000406F0ull);
-    Vmcs::write(VmcsField::HostIA32_SYSENTER_CS, 0);
-    Vmcs::write(VmcsField::HostIA32_SYSENTER_ESP, 0);
-    Vmcs::write(VmcsField::HostIA32_SYSENTER_EIP, 0);
+    Vmcs::write(VmcsField::HostCR0, s.host_cr0);
+    Vmcs::write(VmcsField::HostCR3, s.host_cr3);
+    Vmcs::write(VmcsField::HostCR4, s.host_cr4);
+    Vmcs::write(VmcsField::HostIA32_SYSENTER_CS,  __readmsr(0x174));
+    Vmcs::write(VmcsField::HostIA32_SYSENTER_ESP, __readmsr(0x175));
+    Vmcs::write(VmcsField::HostIA32_SYSENTER_EIP, __readmsr(0x176));
 
     return core::Status::Ok;
 }

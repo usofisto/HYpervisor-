@@ -14,8 +14,8 @@ class Vmcs {
 public:
     static core::Status read(VmcsField f, u64& value) noexcept;
     static core::Status write(VmcsField f, u64 value) noexcept;
-    static core::Status clear() noexcept;
-    static core::Status load_current() noexcept;
+    static core::Status clear(u64 vmcs_phys) noexcept;
+    static core::Status load_current(u64 vmcs_phys) noexcept;
     static core::Status launch() noexcept;
     static core::Status resume() noexcept;
     static u64           current() noexcept;

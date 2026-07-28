@@ -24,11 +24,21 @@ ASM_OBJ    = $(patsubst %.S,$(OBJDIR)/%.o,$(ASM_SRC))
 CLI_SRC    = cli/cli.cpp
 TEST_SRC   = tests/test_core.cpp
 
+ifeq ($(OS),Windows_NT)
+	MKDIR = if not exist "$(subst /,\,$1)" mkdir "$(subst /,\,$1)"
+	RM = rmdir /s /q
+	LS = dir
+else
+	MKDIR = mkdir -p "$1"
+	RM = rm -rf
+	LS = ls -la
+endif
+
 .PHONY: all clean test info
 
 all: $(BIN)/sentinel-cli.exe $(BIN)/sentinel-test.exe
 	@echo Build complete.
-	@ls -la $(BIN)/
+	@$(LS) "$(subst /,\,$(BIN))"
 
 $(BIN)/sentinel-cli.exe: $(OBJDIR)/cli/cli.o $(LIB_OBJ) $(ASM_OBJ) | $(BIN)
 	$(CXX) -o $@ $^ $(LDFLAGS)
@@ -37,18 +47,18 @@ $(BIN)/sentinel-test.exe: $(OBJDIR)/tests/test_core.o $(LIB_OBJ) $(ASM_OBJ) | $(
 	$(CXX) -o $@ $^ $(LDFLAGS)
 
 $(OBJDIR)/%.o: %.cpp | $(OBJDIR)
-	@mkdir -p $(dir $@)
+	@$(call MKDIR,$(dir $@))
 	$(CXX) $(CXXFLAGS) -I. -c -o $@ $<
 
 $(OBJDIR)/%.o: %.S | $(OBJDIR)
-	@mkdir -p $(dir $@)
+	@$(call MKDIR,$(dir $@))
 	$(AS) $(ASFLAGS) -o $@ $<
 
 $(BIN):
-	mkdir -p $(BIN)
+	@$(call MKDIR,$(BIN))
 
 $(OBJDIR):
-	mkdir -p $(OBJDIR)
+	@$(call MKDIR,$(OBJDIR))
 
 test: $(BIN)/sentinel-test.exe
 	$(BIN)/sentinel-test.exe
@@ -57,4 +67,4 @@ info: $(BIN)/sentinel-cli.exe
 	$(BIN)/sentinel-cli.exe info
 
 clean:
-	rm -rf $(BUILD)
+	-$(RM) "$(subst /,\,$(BUILD))"

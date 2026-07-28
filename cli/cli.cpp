@@ -1,10 +1,17 @@
 #include "../service/driver_loader.hpp"
 #include "../core/cpuid.hpp"
 #include "../core/types.hpp"
+#include "../driver/ioctl.hpp"
+#include "../driver/event_log.hpp"
+#include "../syscall/syscall_table_nt.hpp"
 
+#include <windows.h>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
+#include <thread>
+#include <chrono>
 
 namespace sp = sentinel;
 
@@ -55,11 +62,93 @@ static int run_install(const wchar_t* driver_path) {
     return 0;
 }
 
+// ── Dashboard / Monitor ──────────────────────────────────────────────────
+
+static int run_monitor() {
+    void* h = nullptr;
+    auto st = sp::user::open_device(L"\\\\.\\SentinelHv0", h);
+    if (st != sp::core::Status::Ok) {
+        std::fprintf(stderr, "Failed to connect to SentinelHv driver: %s\n", sp::core::status_to_string(st));
+        return 1;
+    }
+
+    std::printf("\x1b[36m[SentinelHv] \x1b[0mLive event stream started. Press Ctrl+C to exit.\n\n");
+
+    const u32 max_events = 64;
+    std::vector<u8> buffer(sizeof(sp::driver::EventBufferRequest) + max_events * sizeof(sp::driver::HvEvent));
+    auto* req = reinterpret_cast<sp::driver::EventBufferRequest*>(buffer.data());
+
+    u64 total_syscalls = 0;
+    u64 total_ept = 0;
+
+    while (true) {
+        req->max_events = max_events;
+        req->events_read = 0;
+        req->events_pending = 0;
+
+        unsigned long bytes_ret = 0;
+        st = sp::user::device_ioctl(h, IOCTL_SENTINEL_READ_EVENTS, req, sizeof(sp::driver::EventBufferRequest),
+                                    buffer.data(), (unsigned long)buffer.size(), &bytes_ret);
+        
+        if (st == sp::core::Status::Ok && req->events_read > 0) {
+            auto* events = reinterpret_cast<sp::driver::HvEvent*>(req + 1);
+            for (u32 i = 0; i < req->events_read; ++i) {
+                const auto& ev = events[i];
+                if (ev.type == sp::driver::EventType::Syscall) {
+                    total_syscalls++;
+                    const char* name = sp::syscall::nt_syscall_name(ev.syscall.sysnum);
+                    const char* action = (ev.syscall.action == 1) ? "\x1b[31mBLOCK\x1b[0m" : "\x1b[32mTRACE\x1b[0m";
+                    std::printf("\x1b[90m[%08x] \x1b[35m[CORE %u]\x1b[0m SYSCALL %-20s %s RIP: 0x%016llx A0: 0x%llx\n",
+                                (u32)ev.timestamp, ev.core_id, name, action, ev.syscall.rip, ev.syscall.arg0);
+                } else if (ev.type == sp::driver::EventType::EptViolation) {
+                    total_ept++;
+                    std::printf("\x1b[90m[%08x] \x1b[35m[CORE %u]\x1b[0m \x1b[31mEPT_VIO\x1b[0m GPA: 0x%016llx GVA: 0x%016llx QUAL: 0x%llx\n",
+                                (u32)ev.timestamp, ev.core_id, ev.ept.guest_phys, ev.ept.guest_virt, ev.ept.qualification);
+                }
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    
+    sp::user::close_device(h);
+    return 0;
+}
+
+// ── EPT Hooking ──────────────────────────────────────────────────────────
+
+static int run_hook(const char* phys_addr_hex) {
+    void* h = nullptr;
+    auto st = sp::user::open_device(L"\\\\.\\SentinelHv0", h);
+    if (st != sp::core::Status::Ok) {
+        std::fprintf(stderr, "Failed to connect to SentinelHv driver: %s\n", sp::core::status_to_string(st));
+        return 1;
+    }
+
+    sp::driver::EptHookRequest req{};
+    req.guest_phys = std::strtoull(phys_addr_hex, nullptr, 16);
+    req.hook_read = 0;
+    req.hook_write = 0;
+    req.hook_exec = 1;
+
+    unsigned long bytes_ret = 0;
+    st = sp::user::device_ioctl(h, IOCTL_SENTINEL_EPT_HOOK, &req, sizeof(req), nullptr, 0, &bytes_ret);
+    
+    if (st == sp::core::Status::Ok) {
+        std::printf("\x1b[32m[+] EPT execute-only hook applied to GPA 0x%016llx\x1b[0m\n", req.guest_phys);
+    } else {
+        std::printf("\x1b[31m[-] EPT hook failed: %s\x1b[0m\n", sp::core::status_to_string(st));
+    }
+
+    sp::user::close_device(h);
+    return (st == sp::core::Status::Ok) ? 0 : 1;
+}
+
 static void usage() {
-    std::printf("sentinel-cli <command> [args]\n");
+    std::printf("SentinelHv CLI\n");
     std::printf("  info                          Show VMX/EPT capabilities of the host CPU\n");
-    std::printf("  install <path\\to\\SentinelHv.sys>\n");
-    std::printf("                                Load the WDM driver and query VMX info via IOCTL\n");
+    std::printf("  install <path\\to\\sys>         Load driver and init hypervisor\n");
+    std::printf("  monitor                       Live stream of intercepted syscalls & EPT violations\n");
+    std::printf("  hook <phys_addr_hex>          Install an EPT execute-only hook on GPA\n");
     std::printf("  test                          Run the in-process test suite\n");
 }
 
@@ -73,6 +162,17 @@ int main(int argc, char** argv) {
         std::wstring wpath;
         for (const char* p = argv[2]; *p; ++p) wpath.push_back(static_cast<wchar_t>(*p));
         return run_install(wpath.c_str());
+    } else if (cmd == "monitor") {
+        // Enable ANSI colors in Windows console
+        HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        DWORD dwMode = 0;
+        if (hOut != INVALID_HANDLE_VALUE && GetConsoleMode(hOut, &dwMode)) {
+            SetConsoleMode(hOut, dwMode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        }
+        return run_monitor();
+    } else if (cmd == "hook") {
+        if (argc < 3) { std::fprintf(stderr, "hook: missing <phys_addr_hex>\n"); return 1; }
+        return run_hook(argv[2]);
     } else if (cmd == "test") {
         return std::system("sentinel-test.exe");
     } else {

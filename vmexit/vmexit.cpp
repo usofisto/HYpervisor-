@@ -1,6 +1,11 @@
 #include "vmexit.hpp"
 #include "../vmx/vmcs.hpp"
 #include "../core/cpuid.hpp"
+#include "../driver/event_log.hpp"
+
+#ifdef _KERNEL_MODE
+#include <ntddk.h>
+#endif
 
 #include <cstring>
 
@@ -143,13 +148,69 @@ core::Status handle_hlt(VmExitContext& ctx, u64& guest_rip_delta) noexcept {
 
 core::Status handle_invd(VmExitContext& ctx, u64& guest_rip_delta) noexcept {
     (void)ctx;
+    // INVD invalidates all internal caches without writeback — dangerous in
+    // a hypervisor context because it can corrupt host memory.  The correct
+    // emulation is to execute WBINVD (write-back + invalidate) so modified
+    // cache lines are flushed to RAM before invalidation.
+#if defined(_MSC_VER)
+    __wbinvd();
+#else
+    __asm__ __volatile__("wbinvd" ::: "memory");
+#endif
     guest_rip_delta = 2;
     return core::Status::Ok;
 }
 
+// EPT violation qualification bits (Intel SDM Vol 3C, Section 27.2.1)
+static constexpr u64 EPT_QUAL_DATA_READ       = (1ull << 0);
+static constexpr u64 EPT_QUAL_DATA_WRITE      = (1ull << 1);
+static constexpr u64 EPT_QUAL_INSTR_FETCH     = (1ull << 2);
+static constexpr u64 EPT_QUAL_PAGE_READABLE   = (1ull << 3);
+static constexpr u64 EPT_QUAL_PAGE_WRITEABLE  = (1ull << 4);
+static constexpr u64 EPT_QUAL_PAGE_EXECUTABLE = (1ull << 5);
+static constexpr u64 EPT_QUAL_GVA_VALID       = (1ull << 7);
+
 core::Status handle_ept_violation(VmExitContext& ctx, u64 qualification,
                                   u64 guest_phys, u64& guest_rip_delta) noexcept {
-    (void)ctx; (void)qualification; (void)guest_phys;
+    (void)ctx;
+
+    // Decode access type that caused the violation.
+    const bool was_read  = (qualification & EPT_QUAL_DATA_READ)   != 0;
+    const bool was_write = (qualification & EPT_QUAL_DATA_WRITE)  != 0;
+    const bool was_exec  = (qualification & EPT_QUAL_INSTR_FETCH) != 0;
+
+    // Page permissions at the time of violation.
+    const bool pg_r = (qualification & EPT_QUAL_PAGE_READABLE)   != 0;
+    const bool pg_w = (qualification & EPT_QUAL_PAGE_WRITEABLE)  != 0;
+    const bool pg_x = (qualification & EPT_QUAL_PAGE_EXECUTABLE) != 0;
+
+    (void)was_read; (void)was_write; (void)was_exec;
+    (void)pg_r;     (void)pg_w;     (void)pg_x;
+    (void)guest_phys;
+
+#ifdef _KERNEL_MODE
+    // Log the EPT violation
+    u32 core_id = KeGetCurrentProcessorNumberEx(NULL);
+    u64 guest_virt = 0;
+    if (qualification & EPT_QUAL_GVA_VALID) {
+        Vmcs::read(VmcsField::GuestLinearAddress, guest_virt);
+    }
+    
+    u64 guest_rip = 0;
+    Vmcs::read(VmcsField::GuestRIP, guest_rip);
+
+    auto log_ev = driver::make_ept_event(core_id, guest_phys, guest_virt, qualification, guest_rip);
+    driver::event_log_push(log_ev);
+#endif
+
+    // In a full implementation:
+    //   - Look up the GPA in the hook table.
+    //   - If hooked: swap in the shadow page, adjust permissions, VMRESUME.
+    //   - If not hooked: this is a genuine misconfiguration — inject #GP or
+    //     halt the core.
+    //
+    // For now we perform a no-op (RIP does NOT advance on EPT violations;
+    // the faulting instruction must be retried after the PTE is fixed).
     guest_rip_delta = 0;
     return core::Status::Ok;
 }

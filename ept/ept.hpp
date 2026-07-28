@@ -31,20 +31,43 @@ struct EptPageTable {
     EptPte entries[512];
 };
 
+// ── Per-hook entry ───────────────────────────────────────────────────
+// Tracks one EPT page hook: the 4KB-aligned guest physical address,
+// the PTE that was modified, and the original permissions/PFN so that
+// unhooking can restore the mapping exactly.
+
+struct EptHook {
+    EptPte* pte;            // pointer to the 4KB PTE that was modified
+    u64     guest_phys;     // 4KB-aligned GPA of the hooked page
+    u64     original_pte;   // saved raw value before the hook was applied
+    bool    active;         // true when this slot is occupied
+};
+
+constexpr u32 EPT_MAX_HOOKS = 64;
+
 struct EptState {
     EptPageTable* pml4;
     u64           pml4_phys;
-    EptPte*       hook_pte;          // when we split a 2MB mapping, the page-level PTE that was originally large
-    u64           hook_guest_phys;   // 4KB-aligned guest physical address that is "hooked" (EXEC-only / NX)
-    u64           hook_real_pfn;     // the original (read-only) frame hidden behind the hook
     bool          ready;
+
+    // Multi-hook table (replaces single hook_pte / hook_guest_phys fields)
+    EptHook  hooks[EPT_MAX_HOOKS];
+    u32      hook_count;
 };
 
 core::Status init(EptState& s, u64 ept_pml4_phys) noexcept;
 core::Status build_identity_map(EptState& s) noexcept;
 core::Status split_large_page(EptState& s, u64 gpa) noexcept;
+
+// Legacy single-hook API (kept for compatibility with existing IOCTL)
 core::Status hook_page_execute_only(EptState& s, u64 gpa) noexcept;
 core::Status unhook_page(EptState& s) noexcept;
+
+// Extended multi-hook API
+core::Status hook_page_execute_only_ex(EptState& s, u64 gpa) noexcept;
+core::Status unhook_page_by_gpa(EptState& s, u64 gpa) noexcept;
+void         unhook_all(EptState& s) noexcept;
+bool         is_hooked(const EptState& s, u64 gpa) noexcept;
 
 u64   pointer_to_pml4(const EptState& s) noexcept;
 u32   ept_mt_for(u8 pat_value) noexcept;
